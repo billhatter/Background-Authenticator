@@ -18,6 +18,12 @@ internal sealed class AppSettings
 
     public string? WorkspacePath { get; set; }
 
+    public bool EnableInteractiveReauthOnUnauthorized { get; set; } = true;
+
+    public int InteractiveReauthCooldownMinutes { get; set; } = 60;
+
+    public int InteractiveReauthTimeoutSeconds { get; set; } = 180;
+
     public int GetNormalizedIntervalMinutes()
     {
         if (AllowedIntervals.Contains(IntervalMinutes))
@@ -30,4 +36,10 @@ internal sealed class AppSettings
             .ThenBy(x => x)
             .First();
     }
+
+    public int GetNormalizedInteractiveReauthCooldownMinutes() =>
+        Math.Clamp(InteractiveReauthCooldownMinutes, 5, 240);
+
+    public int GetNormalizedInteractiveReauthTimeoutSeconds() =>
+        Math.Clamp(InteractiveReauthTimeoutSeconds, 60, 900);
 }

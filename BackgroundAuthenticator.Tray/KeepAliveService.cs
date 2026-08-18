@@ -7,6 +7,7 @@ internal sealed class KeepAliveService
     private readonly AppSettings _settings;
     private readonly Uri? _collectionUri;
     private readonly string _logPath;
+    private DateTimeOffset? _lastSuccessfulInteractiveReauthAttemptUtc;
 
     public KeepAliveService(AppSettings settings, Uri? collectionUri, string logPath)
     {
@@ -30,28 +31,42 @@ internal sealed class KeepAliveService
         }
 
         // First try without /collection if no URI is provided, or try with existing workspace
-        var result = await TryRunTfDirAsync(tfExePath, collectionUri: null, workingDirectory, cancellationToken, timestamp, authMode: "tf.exe workspace");
+        var result = await TryRunTfDirAsync(
+            tfExePath,
+            collectionUri: null,
+            workingDirectory,
+            cancellationToken,
+            timestamp,
+            authMode: "tf.exe workspace",
+            writeLog: false);
         if (result.Success)
         {
-            return result;
+            return LogAndReturn(result);
         }
 
         if (ContainsSourceServerUndetermined(result.Message))
         {
             var discoveredUri = await TryDiscoverCollectionUriFromWorkspacesAsync(tfExePath, workingDirectory, cancellationToken);
-            if (discoveredUri is not null)
+            // When workspace discovery fails (e.g. credentials expired), fall back to the
+            // configured collection URI so the probe can surface a TF30063 error and allow
+            // the interactive reauth path to fire correctly.
+            var probeUri = discoveredUri ?? _collectionUri;
+            if (probeUri is not null)
             {
                 var discoveredResult = await TryRunTfDirAsync(
                     tfExePath,
-                    collectionUri: discoveredUri,
+                    collectionUri: probeUri,
                     workingDirectory,
                     cancellationToken,
                     timestamp,
-                    authMode: "tf.exe workspace + discovered collection");
+                    authMode: discoveredUri is not null
+                        ? "tf.exe workspace + discovered collection"
+                        : "tf.exe workspace + configured collection",
+                    writeLog: false);
 
                 if (discoveredResult.Success)
                 {
-                    return discoveredResult;
+                    return LogAndReturn(discoveredResult);
                 }
 
                 result = discoveredResult;
@@ -61,21 +76,43 @@ internal sealed class KeepAliveService
         // Optional fallback: if workspace-based attempt failed, retry with explicit collection URL.
         if (_settings.UseCollectionFallbackWhenWorkspaceFails && _collectionUri is not null)
         {
-            var retryResult = await TryRunTfDirAsync(tfExePath, collectionUri: _collectionUri, workingDirectory, cancellationToken, timestamp, authMode: "tf.exe /collection fallback");
+            var retryResult = await TryRunTfDirAsync(
+                tfExePath,
+                collectionUri: _collectionUri,
+                workingDirectory,
+                cancellationToken,
+                timestamp,
+                authMode: "tf.exe /collection fallback",
+                writeLog: false);
             if (retryResult.Success)
             {
-                return retryResult;
+                return LogAndReturn(retryResult);
             }
 
-            // If retry also failed, return the retry result (which has the more specific error)
-            return retryResult;
+            result = retryResult;
         }
 
-        // If no collection URI and first attempt failed, return that failure
-        return result;
+        if (ShouldAttemptInteractiveReauth(result, timestamp))
+        {
+            var reauthProbeResult = await TryRunInteractiveReauthAsync(
+                tfExePath,
+                workingDirectory,
+                cancellationToken,
+                timestamp,
+                result.Endpoint);
+
+            if (reauthProbeResult.Success)
+            {
+                return LogAndReturn(reauthProbeResult);
+            }
+
+            result = reauthProbeResult;
+        }
+
+        return LogAndReturn(result);
     }
 
-    private async Task<KeepAliveResult> TryRunTfDirAsync(string tfExePath, Uri? collectionUri, string? workingDirectory, CancellationToken cancellationToken, DateTimeOffset timestamp, string authMode)
+    private async Task<KeepAliveResult> TryRunTfDirAsync(string tfExePath, Uri? collectionUri, string? workingDirectory, CancellationToken cancellationToken, DateTimeOffset timestamp, string authMode, bool writeLog = true)
     {
         var startInfo = new ProcessStartInfo
         {
@@ -130,22 +167,25 @@ internal sealed class KeepAliveService
                 ? "tf.exe authentication check succeeded."
                 : $"tf.exe authentication check failed with exit code {process.ExitCode}{(detail is null ? "." : $": {detail}")}";
 
-            return LogAndReturn(new KeepAliveResult(timestamp, success, process.ExitCode, message, collectionUri ?? _collectionUri, authMode));
+            var result = new KeepAliveResult(timestamp, success, process.ExitCode, message, collectionUri ?? _collectionUri, authMode);
+            return writeLog ? LogAndReturn(result) : result;
         }
         catch (OperationCanceledException)
         {
             var message = cancellationToken.IsCancellationRequested
                 ? "tf.exe authentication check canceled."
                 : "tf.exe authentication check timed out.";
-            return LogAndReturn(new KeepAliveResult(timestamp, false, null, message, collectionUri ?? _collectionUri, authMode));
+            var result = new KeepAliveResult(timestamp, false, null, message, collectionUri ?? _collectionUri, authMode);
+            return writeLog ? LogAndReturn(result) : result;
         }
         catch (Exception ex)
         {
-            return LogAndReturn(new KeepAliveResult(
+            var result = new KeepAliveResult(
                 timestamp, false, null,
                 $"tf.exe authentication check exception: {ex.GetType().Name}: {ex.Message}",
                 collectionUri ?? _collectionUri,
-                authMode));
+                authMode);
+            return writeLog ? LogAndReturn(result) : result;
         }
     }
 
@@ -155,6 +195,48 @@ internal sealed class KeepAliveService
 
     private static bool ContainsSourceServerUndetermined(string message) =>
         message.Contains("Unable to determine the source control server", StringComparison.OrdinalIgnoreCase);
+
+    private static bool ContainsUnauthorizedAccess(string message) =>
+        message.Contains("TF30063", StringComparison.OrdinalIgnoreCase)
+        || message.Contains("not authorized", StringComparison.OrdinalIgnoreCase);
+
+    internal static Uri? ResolveInteractiveReauthEndpoint(Uri? lastAttemptedEndpoint, Uri? configuredCollectionUri) =>
+        lastAttemptedEndpoint ?? configuredCollectionUri;
+
+    internal static bool ShouldAttemptInteractiveReauth(
+        bool isEnabled,
+        string message,
+        DateTimeOffset nowUtc,
+        DateTimeOffset? lastSuccessfulInteractiveReauthUtc,
+        TimeSpan cooldown)
+    {
+        if (!isEnabled)
+        {
+            return false;
+        }
+
+        if (!ContainsUnauthorizedAccess(message))
+        {
+            return false;
+        }
+
+        if (lastSuccessfulInteractiveReauthUtc is null)
+        {
+            return true;
+        }
+
+        return nowUtc - lastSuccessfulInteractiveReauthUtc.Value >= cooldown;
+    }
+
+    private bool ShouldAttemptInteractiveReauth(KeepAliveResult result, DateTimeOffset nowUtc)
+    {
+        return ShouldAttemptInteractiveReauth(
+            _settings.EnableInteractiveReauthOnUnauthorized,
+            result.Message,
+            nowUtc,
+            _lastSuccessfulInteractiveReauthAttemptUtc,
+            TimeSpan.FromMinutes(_settings.GetNormalizedInteractiveReauthCooldownMinutes()));
+    }
 
     private string? ResolveWorkingDirectory()
     {
@@ -221,6 +303,118 @@ internal sealed class KeepAliveService
         catch
         {
             return null;
+        }
+    }
+
+    private async Task<KeepAliveResult> TryRunInteractiveReauthAsync(
+        string tfExePath,
+        string? workingDirectory,
+        CancellationToken cancellationToken,
+        DateTimeOffset timestamp,
+        Uri? lastAttemptedEndpoint)
+    {
+        var collectionUri = ResolveInteractiveReauthEndpoint(lastAttemptedEndpoint, _collectionUri);
+
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = tfExePath,
+            UseShellExecute = true,
+            CreateNoWindow = false,
+            WindowStyle = ProcessWindowStyle.Normal
+        };
+        if (!string.IsNullOrWhiteSpace(workingDirectory))
+        {
+            startInfo.WorkingDirectory = workingDirectory;
+        }
+
+        var argumentParts = new List<string> { "workspaces" };
+        if (collectionUri is not null)
+        {
+            argumentParts.Add($"/collection:{collectionUri.AbsoluteUri.TrimEnd('/')}");
+        }
+        argumentParts.Add("/owner:*");
+        argumentParts.Add("/computer:*");
+
+        startInfo.Arguments = string.Join(' ', argumentParts);
+
+        try
+        {
+            using var process = new Process { StartInfo = startInfo };
+            process.Start();
+
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(_settings.GetNormalizedInteractiveReauthTimeoutSeconds()));
+
+            try
+            {
+                await process.WaitForExitAsync(timeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                if (!process.HasExited)
+                {
+                    if (cancellationToken.IsCancellationRequested)
+                    {
+                        process.Kill(entireProcessTree: false);
+                    }
+                    else
+                    {
+                        return new KeepAliveResult(
+                            timestamp,
+                            false,
+                            null,
+                            "Interactive tf.exe reauthentication timed out while waiting for user sign-in. If a sign-in window is still open, complete it and the next keep-alive should recover.",
+                            collectionUri ?? _collectionUri,
+                            "tf.exe interactive reauth");
+                    }
+                }
+
+                throw;
+            }
+
+            if (process.ExitCode != 0)
+            {
+                return new KeepAliveResult(
+                    timestamp,
+                    false,
+                    process.ExitCode,
+                    $"Interactive tf.exe reauthentication attempt failed with exit code {process.ExitCode}.",
+                    collectionUri ?? _collectionUri,
+                    "tf.exe interactive reauth");
+            }
+
+            var verifyResult = await TryRunTfDirAsync(
+                tfExePath,
+                collectionUri,
+                workingDirectory,
+                cancellationToken,
+                timestamp,
+                "tf.exe interactive reauth + verify",
+                writeLog: false);
+
+            if (verifyResult.Success)
+            {
+                _lastSuccessfulInteractiveReauthAttemptUtc = DateTimeOffset.UtcNow;
+            }
+
+            return verifyResult;
+        }
+        catch (OperationCanceledException)
+        {
+            var message = cancellationToken.IsCancellationRequested
+                ? "Interactive tf.exe reauthentication attempt canceled."
+                : "Interactive tf.exe reauthentication attempt timed out.";
+            return new KeepAliveResult(timestamp, false, null, message, collectionUri ?? _collectionUri, "tf.exe interactive reauth");
+        }
+        catch (Exception ex)
+        {
+            return new KeepAliveResult(
+                timestamp,
+                false,
+                null,
+                $"Interactive tf.exe reauthentication exception: {ex.GetType().Name}: {ex.Message}",
+                collectionUri ?? _collectionUri,
+                "tf.exe interactive reauth");
         }
     }
 
